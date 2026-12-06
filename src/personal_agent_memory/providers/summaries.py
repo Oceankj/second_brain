@@ -144,7 +144,10 @@ class GroqSummaryProvider:
         request = urllib.request.Request(
             "https://api.groq.com/openai/v1/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "second-brain-groq-adapter/1.0",
+            },
             method="POST",
         )
         request.add_unredirected_header("Authorization", f"Bearer {self.api_key}")

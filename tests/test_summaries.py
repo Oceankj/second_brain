@@ -104,6 +104,7 @@ def test_groq_summary_provider_uses_config_and_records_usage(monkeypatch):
         assert request.full_url == "https://api.groq.com/openai/v1/chat/completions"
         assert request.get_method() == "POST"
         assert request.get_header("Authorization") == "Bearer test-key"
+        assert request.get_header("User-agent") == "second-brain-groq-adapter/1.0"
         assert timeout == 4
         assert json.loads(request.data) == {
             "model": "openai/gpt-oss-120b",
