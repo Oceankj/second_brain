@@ -465,6 +465,7 @@ class CandidateReviewService:
         days = sorted({item["source_date"] for item in selected})
         selected_ids = [item["id"] for item in selected]
         diaries = []
+        provider_failure_dates = []
         for day in days:
             sources = await repo.consolidation.diary_sources(
                 user_id=user_id,
@@ -484,6 +485,13 @@ class CandidateReviewService:
             body = prepared["body"]
             if not body:
                 continue
+            rendered_sources = [s for s in prepared["sources"] if s["blocks"]]
+            if rendered_sources and all(
+                s["validation"] == "fallback_provider_error"
+                or s["compression"]["status"] == "fallback_provider_error"
+                for s in rendered_sources
+            ):
+                provider_failure_dates.append(day.isoformat())
             existing = await repo.memory_items.find_diary_by_date(
                 user_id=user_id,
                 event_date=day.isoformat(),
@@ -507,6 +515,7 @@ class CandidateReviewService:
             "reply_context_dropped_ids": [item["id"] for item in dropped_reply_context],
             "has_more": len(candidates) > len(selected),
             "notes": [note.model_dump() for note in plan.notes],
+            "diary_provider_failure_dates": provider_failure_dates,
             "diaries": [
                 {
                     "date": d["date"].isoformat(),

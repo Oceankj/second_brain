@@ -64,6 +64,7 @@ def result(status, remaining=False):
         "has_more": remaining,
         "notes": [{"body": "private-note"}],
         "diaries": [{"body": "private-diary"}],
+        "diary_provider_failure_dates": [],
         "usage_run_id": "12345678-1234-1234-1234-123456789012",
     }
 
@@ -86,6 +87,18 @@ def test_save_drains_batches(monkeypatch, tmp_path):
     )
     run()
     assert len(requests) == 2 and all(not r["dry_run"] for r in requests)
+
+
+def test_provider_outage_reports_saved_dates_after_draining(monkeypatch, tmp_path, capsys):
+    failed = {**result("accepted", True), "diary_provider_failure_dates": ["2026-11-18"]}
+    run, requests, _ = run_workflow(monkeypatch, tmp_path, [failed, failed, result("accepted")])
+    with pytest.raises(SystemExit, match="Diary summaries unavailable"):
+        run()
+    assert len(requests) == 3
+    log = capsys.readouterr().out
+    assert "::error title=Diary summary unavailable::" in log
+    assert log.count("2026-11-18") == 1
+    assert "private" not in log + (tmp_path / "summary.md").read_text()
 
 
 def test_batch_limit_stops_without_extra_post(monkeypatch, tmp_path):

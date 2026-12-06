@@ -123,6 +123,7 @@ async def test_merge_and_split_preserve_provenance_tags_and_graph():
     result = await service.review(ReviewCandidatesInput(token="t"), user_id="user-local")
     assert result["status"] == "accepted"
     assert len(result["notes"]) == len(result["diaries"]) == 2
+    assert result["diary_provider_failure_dates"] == []
     assert result["notes"][0]["event_date"] == "2026-08-29"
     assert repo.memory_items.archived == ["a", "b"]
     assert repo.consolidation.copy_tags.await_args_list[0].kwargs == {
@@ -168,8 +169,27 @@ async def test_summary_failure_promotes_originals_with_auditable_fallback(error)
     result = await service.review(ReviewCandidatesInput(token="t"), user_id="user-local")
     assert result["status"] == "accepted"
     assert result["plan_fallback_reason"] == "summary_unavailable"
+    assert result["diary_provider_failure_dates"] == ["2026-08-29"]
     assert result["notes"][0]["body"] == item["body"]
     assert repo.memory_items.archived == ["a"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("second_presentation", ["verbatim", "work_report"])
+async def test_diary_outage_requires_provider_errors_for_every_source(second_presentation):
+    service, _, summary, _ = setup_review([source("a", "2026-11-18"), source("b", "2026-11-18")])
+    summary.summarize.side_effect = [
+        RuntimeError("provider unavailable"),  # candidate review
+        RuntimeError("provider unavailable"),  # first source classification
+        json.dumps({
+            "presentation": second_presentation,
+            "blocks": [{"id": "b0", "kinds": ["event"], "disposition": "keep"}],
+        }),
+        RuntimeError("provider unavailable"),  # only used for a work report
+    ]
+    result = await service.review(ReviewCandidatesInput(token="t"), user_id="user-local")
+    expected = ["2026-11-18"] if second_presentation == "work_report" else []
+    assert result["diary_provider_failure_dates"] == expected
 
 
 @pytest.mark.anyio
