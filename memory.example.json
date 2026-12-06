@@ -33,6 +33,11 @@
       "timeout_seconds": 60,
       "max_tokens": 1200,
       "temperature": 0.2
+    },
+    "groq": {
+      "model": "openai/gpt-oss-120b",
+      "timeout_seconds": 60,
+      "max_tokens": 8192
     }
   },
   "daily_diary": {

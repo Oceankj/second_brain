@@ -21,6 +21,9 @@ from personal_agent_memory.config.defaults import (
     DEFAULT_DATABASE_POOL_TIMEOUT_SECONDS,
     DEFAULT_EMBEDDING_DIMENSION,
     DEFAULT_EMBEDDING_PROVIDER,
+    DEFAULT_GROQ_SUMMARY_MAX_TOKENS,
+    DEFAULT_GROQ_SUMMARY_MODEL,
+    DEFAULT_GROQ_SUMMARY_TIMEOUT_SECONDS,
     DEFAULT_LINK_EXPANSION_MAX_ITEMS,
     DEFAULT_LINK_EXPANSION_SOURCE_LIMIT,
     DEFAULT_LINK_EXPANSION_SOURCE_WEIGHT,
@@ -77,6 +80,10 @@ class Settings:
     cloudflare_summary_timeout_seconds: float = DEFAULT_CLOUDFLARE_SUMMARY_TIMEOUT_SECONDS
     cloudflare_summary_max_tokens: int = DEFAULT_CLOUDFLARE_SUMMARY_MAX_TOKENS
     cloudflare_summary_temperature: float = DEFAULT_CLOUDFLARE_SUMMARY_TEMPERATURE
+    groq_summary_api_key: str | None = None
+    groq_summary_model: str = DEFAULT_GROQ_SUMMARY_MODEL
+    groq_summary_timeout_seconds: float = DEFAULT_GROQ_SUMMARY_TIMEOUT_SECONDS
+    groq_summary_max_tokens: int = DEFAULT_GROQ_SUMMARY_MAX_TOKENS
     summary_source_max_chars: int = DEFAULT_SUMMARY_SOURCE_MAX_CHARS
     reply_context_decay: float = DEFAULT_REPLY_CONTEXT_DECAY
     reply_context_depth_cap: int = DEFAULT_REPLY_CONTEXT_DEPTH_CAP

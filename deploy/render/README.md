@@ -72,6 +72,13 @@ deploy/render/memory.json    # committed Render deployment preset
 Render env vars              # DATABASE_URL, tokens, Cloudflare credentials
 ```
 
+若要用 Groq 處理候選筆記審核和 diary，在 Render 的服務環境變數設定
+`MEMORY_SUMMARY_PROVIDER=groq` 和 `GROQ_API_KEY`，部署後生效。預設模型為
+`openai/gpt-oss-120b`。本機也可以在 `memory.json` 設定 `summary.provider`
+為 `groq`，並在環境提供金鑰。若要調整模型、逾時或輸出 token 上限，請參考
+[memory.example.json](../../memory.example.json) 的 `summary.groq`。
+若 embedding 使用 Cloudflare，仍須提供原本的 Cloudflare 憑證。
+
 ## 3. 本機 Docker 驗證
 
 Build image：

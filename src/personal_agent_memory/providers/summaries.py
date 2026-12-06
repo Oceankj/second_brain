@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import urllib.error
 import urllib.request
 from typing import Protocol
@@ -103,3 +104,66 @@ class CloudflareSummaryProvider:
             raise RuntimeError("Cloudflare summary response had an invalid text shape")
 
         return summary.strip()
+
+
+class GroqSummaryProvider:
+    """Generate the JSON objects expected by candidate review and diary preparation."""
+
+    def __init__(
+        self, *, api_key: str, model: str, timeout_seconds: float, max_tokens: int
+    ) -> None:
+        if not api_key.strip():
+            raise ValueError("api_key is required for GroqSummaryProvider")
+        if not model.strip():
+            raise ValueError("groq summary model is required")
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("groq summary timeout_seconds must be positive and finite")
+        if max_tokens <= 0:
+            raise ValueError("groq summary max_tokens must be positive")
+        self.api_key = api_key.strip()
+        self.model = model
+        self.timeout_seconds = timeout_seconds
+        self.max_tokens = max_tokens
+
+    async def summarize(self, *, system_prompt: str, user_prompt: str) -> str:
+        return await asyncio.to_thread(
+            self._summarize_sync, system_prompt=system_prompt, user_prompt=user_prompt
+        )
+
+    @track_usage(provider="groq", operation="summary")
+    def _summarize_sync(self, *, system_prompt: str, user_prompt: str) -> str:
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "max_completion_tokens": self.max_tokens,
+            "response_format": {"type": "json_object"},
+        }
+        request = urllib.request.Request(
+            "https://api.groq.com/openai/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        request.add_unredirected_header("Authorization", f"Bearer {self.api_key}")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                body = json.load(response)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise RuntimeError(f"Groq summary request failed with HTTP {exc.code}") from None
+        except (OSError, ValueError):
+            raise RuntimeError("Groq summary request failed or returned invalid JSON") from None
+        observe_usage(body)
+        try:
+            choice = body["choices"][0]
+            if choice["finish_reason"] != "stop":
+                raise RuntimeError("Groq summary did not finish normally")
+            content = choice["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            raise RuntimeError("Groq summary response did not contain text") from None
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("Groq summary response contained empty or invalid text")
+        return content.strip()

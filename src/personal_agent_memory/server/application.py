@@ -12,7 +12,11 @@ from personal_agent_memory.providers.embeddings import (
     EmbeddingProvider,
     OllamaEmbeddingProvider,
 )
-from personal_agent_memory.providers.summaries import CloudflareSummaryProvider, SummaryProvider
+from personal_agent_memory.providers.summaries import (
+    CloudflareSummaryProvider,
+    GroqSummaryProvider,
+    SummaryProvider,
+)
 from personal_agent_memory.repository import PostgresMemoryRepository
 from personal_agent_memory.services.memory import MemoryService
 from personal_agent_memory.services.users import UserService
@@ -128,6 +132,15 @@ def build_embedding_provider(settings: Settings) -> EmbeddingProvider:
 
 
 def build_summary_provider(settings: Settings) -> SummaryProvider:
+    if settings.summary_provider == "groq":
+        if not (settings.groq_summary_api_key or "").strip():
+            raise RuntimeError("GROQ_API_KEY is required for Groq summaries")
+        return GroqSummaryProvider(
+            api_key=settings.groq_summary_api_key,
+            model=settings.groq_summary_model,
+            timeout_seconds=settings.groq_summary_timeout_seconds,
+            max_tokens=settings.groq_summary_max_tokens,
+        )
     if settings.summary_provider == "cloudflare":
         if settings.cloudflare_summary_account_id is None:
             raise RuntimeError("CLOUDFLARE_ACCOUNT_ID is required for Cloudflare summaries")

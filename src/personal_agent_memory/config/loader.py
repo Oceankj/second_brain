@@ -24,6 +24,9 @@ from personal_agent_memory.config.defaults import (
     DEFAULT_DATABASE_POOL_TIMEOUT_SECONDS,
     DEFAULT_EMBEDDING_DIMENSION,
     DEFAULT_EMBEDDING_PROVIDER,
+    DEFAULT_GROQ_SUMMARY_MAX_TOKENS,
+    DEFAULT_GROQ_SUMMARY_MODEL,
+    DEFAULT_GROQ_SUMMARY_TIMEOUT_SECONDS,
     DEFAULT_LINK_EXPANSION_MAX_ITEMS,
     DEFAULT_LINK_EXPANSION_SOURCE_LIMIT,
     DEFAULT_LINK_EXPANSION_SOURCE_WEIGHT,
@@ -198,9 +201,10 @@ def load_embedding_settings(memory_config: Mapping[str, Any]) -> dict[str, Any]:
 def load_summary_settings(memory_config: Mapping[str, Any]) -> dict[str, Any]:
     summary_config = config_section(memory_config, "summary")
     cloudflare_summary_config = config_section(summary_config, "cloudflare")
+    groq_config = config_section(summary_config, "groq")
 
     return {
-        "summary_provider": config_str(
+        "summary_provider": os.environ.get("MEMORY_SUMMARY_PROVIDER") or config_str(
             summary_config,
             key="provider",
             default=DEFAULT_SUMMARY_PROVIDER,
@@ -243,6 +247,16 @@ def load_summary_settings(memory_config: Mapping[str, Any]) -> dict[str, Any]:
             cloudflare_summary_config,
             key="temperature",
             default=DEFAULT_CLOUDFLARE_SUMMARY_TEMPERATURE,
+        ),
+        "groq_summary_api_key": os.environ.get("GROQ_API_KEY"),
+        "groq_summary_model": config_str(
+            groq_config, key="model", default=DEFAULT_GROQ_SUMMARY_MODEL
+        ),
+        "groq_summary_timeout_seconds": config_float_from_section(
+            groq_config, key="timeout_seconds", default=DEFAULT_GROQ_SUMMARY_TIMEOUT_SECONDS
+        ),
+        "groq_summary_max_tokens": config_int_from_section(
+            groq_config, key="max_tokens", default=DEFAULT_GROQ_SUMMARY_MAX_TOKENS
         ),
         "summary_source_max_chars": config_int_from_section(
             summary_config,
