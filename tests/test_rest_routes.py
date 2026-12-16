@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from starlette.requests import Request
@@ -197,3 +198,27 @@ async def test_review_candidates_endpoint_reports_failures(monkeypatch, error, s
     )
     assert response.status_code == status
     assert b"private upstream data" not in response.body
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("handler", ["review_candidates", "create_daily_diary"])
+async def test_maintenance_reports_safe_retry_after(monkeypatch, handler):
+    from unittest.mock import AsyncMock
+
+    from personal_agent_memory.providers import summaries
+
+    error = summaries.SummaryProviderError(
+        "private upstream data", provider="groq", model="test", kind="http_error", http_status=429
+    )
+    monkeypatch.setattr(summaries, "time", SimpleNamespace(monotonic=lambda: 100))
+    service = FakeMemoryService()
+    setattr(
+        service, handler, AsyncMock(side_effect=summaries.SummaryRateLimited(error, retry_at=145))
+    )
+    monkeypatch.setattr(rest, "get_memory_service", lambda: service)
+    response = await getattr(rest, handler)(
+        make_json_request("/maintenance/test", headers={"authorization": "Bearer caller"}, body={})
+    )
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "45"
+    assert json.loads(response.body) == {"error": "summary_rate_limited"}

@@ -227,7 +227,9 @@ Manual `batch_size` accepts 1–5 (default 5); `max_batches` accepts
 1–10 (default 10). The Actions job summary includes counts and server usage run IDs,
 never note/diary bodies. Token counts stay in the server's usage ledger. A timeout does
 not automatically retry a POST because server completion may be unknown. The workflow
-stops starting batches after 30 minutes (45-minute job limit).
+retries a batch when the server explicitly reports a Groq cooldown before saving.
+It honors `Retry-After` within the 30-minute run budget (45-minute job limit).
+If the cooldown exceeds that budget, the batch stays pending for a later run.
 
 The Action calls the deployed `/maintenance/review-candidates` endpoint; it does not
 run the local Python implementation or deploy it. Deploy current code and migrations

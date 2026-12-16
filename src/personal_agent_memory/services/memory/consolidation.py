@@ -8,7 +8,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from personal_agent_memory.contracts.memory import ReviewCandidatesInput
-from personal_agent_memory.providers.summaries import summary_stage
+from personal_agent_memory.providers.summaries import SummaryRateLimited, summary_stage
 from personal_agent_memory.services.memory.chunking import chunk_text
 from personal_agent_memory.services.memory.daily_diary import (
     DailyDiaryService,
@@ -440,6 +440,8 @@ class CandidateReviewService:
                     plan = validate_plan(raw, selected, related)
                 except InvalidReview:
                     fallback_reason = "invalid_model_plan"
+                except SummaryRateLimited:
+                    raise
                 except (RuntimeError, TimeoutError, OSError):
                     fallback_reason = "summary_unavailable"
             if fallback_reason:

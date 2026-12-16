@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
@@ -19,6 +20,8 @@ from personal_agent_memory.providers.usage import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_GROQ_MAX_WAIT_SECONDS = 65
+_GROQ_MAX_ATTEMPTS = 3
 _GROQ_ERROR_CODES = {
     "capacity_exceeded",
     "context_length_exceeded",
@@ -34,6 +37,18 @@ class SummaryProviderError(RuntimeError):
     def __init__(self, message: str, *, provider: str, model: str, kind: str, **details):
         super().__init__(message)
         self.diagnostic = {"provider": provider, "model": model, "kind": kind, **details}
+
+
+class SummaryRateLimited(SummaryProviderError):
+    """The caller can safely defer the operation until this cooldown expires."""
+
+    def __init__(self, error: SummaryProviderError, *, retry_at: float):
+        super().__init__(str(error), **error.diagnostic)
+        self.retry_at = retry_at
+
+    @property
+    def retry_after_seconds(self) -> int:
+        return max(1, math.ceil(self.retry_at - time.monotonic()))
 
 
 @contextmanager
@@ -65,6 +80,9 @@ def _groq_http_error_details(exc: urllib.error.HTTPError) -> dict:
     request_id = exc.headers.get("x-request-id") if exc.headers else None
     if request_id and re.fullmatch(r"req_[A-Za-z0-9]{10,64}", request_id):
         details["provider_request_id"] = request_id
+    retry_after = exc.headers.get("retry-after") if exc.headers and exc.code == 429 else None
+    if retry_after and re.fullmatch(r"[0-9]{1,9}", retry_after.strip()):
+        details["retry_after_seconds"] = int(retry_after)
     try:
         with exc:
             body = json.loads(exc.read(8192))
@@ -192,11 +210,32 @@ class GroqSummaryProvider:
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.max_tokens = max_tokens
+        self._request_lock = asyncio.Lock()
+        self._retry_at = 0.0
+        self._rate_limit_error: SummaryProviderError | None = None
 
     async def summarize(self, *, system_prompt: str, user_prompt: str) -> str:
-        return await asyncio.to_thread(
-            self._summarize_sync, system_prompt=system_prompt, user_prompt=user_prompt
-        )
+        deadline = time.monotonic() + _GROQ_MAX_WAIT_SECONDS
+        async with self._request_lock:
+            for attempt in range(_GROQ_MAX_ATTEMPTS):
+                delay = self._retry_at - time.monotonic()
+                if delay > 0 and self._rate_limit_error is not None:
+                    if self._retry_at > deadline:
+                        raise SummaryRateLimited(self._rate_limit_error, retry_at=self._retry_at)
+                    await asyncio.sleep(delay)
+                self._rate_limit_error = None
+                try:
+                    return await asyncio.to_thread(
+                        self._summarize_sync, system_prompt=system_prompt, user_prompt=user_prompt
+                    )
+                except SummaryProviderError as exc:
+                    if exc.diagnostic.get("http_status") != 429:
+                        raise
+                    self._rate_limit_error = SummaryProviderError(str(exc), **exc.diagnostic)
+                    cooldown = exc.diagnostic.get("retry_after_seconds", 10 * 2**attempt)
+                    self._retry_at = time.monotonic() + max(1, cooldown)
+                    if attempt + 1 == _GROQ_MAX_ATTEMPTS or self._retry_at > deadline:
+                        raise SummaryRateLimited(exc, retry_at=self._retry_at) from None
 
     def _error(self, kind: str, message: str, **details) -> SummaryProviderError:
         return SummaryProviderError(

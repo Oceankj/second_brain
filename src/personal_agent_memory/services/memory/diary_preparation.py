@@ -11,7 +11,11 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
-from personal_agent_memory.providers.summaries import SummaryProvider, summary_stage
+from personal_agent_memory.providers.summaries import (
+    SummaryProvider,
+    SummaryRateLimited,
+    summary_stage,
+)
 
 CLASSIFY_PROMPT = """Choose the presentation of this diary source, then classify its blocks.
 Use presentation="work_report" for operational work: requests to fix a tool, implementation
@@ -171,6 +175,8 @@ async def prepare_diary(
                             system_prompt=CLASSIFY_PROMPT,
                             user_prompt=prompt,
                         )
+                except SummaryRateLimited:
+                    raise
                 except (RuntimeError, TimeoutError, OSError):
                     status = "fallback_provider_error"
                 else:
@@ -371,6 +377,8 @@ async def summarize_work(blocks, *, ancestors, summary_factory, source_max_chars
         }
     except (ValidationError, ValueError):
         return {"status": "fallback_invalid_summary"}
+    except SummaryRateLimited:
+        raise
     except (RuntimeError, TimeoutError, OSError):
         return {"status": "fallback_provider_error"}
 

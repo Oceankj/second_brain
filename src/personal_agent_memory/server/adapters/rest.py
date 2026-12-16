@@ -11,6 +11,7 @@ from starlette.routing import Route
 
 from personal_agent_memory.contracts import CreateDailyDiaryInput
 from personal_agent_memory.contracts.memory import IngestMessagesInput, ReviewCandidatesInput
+from personal_agent_memory.providers.summaries import SummaryRateLimited
 from personal_agent_memory.server.dependencies import get_memory_service
 from personal_agent_memory.services.memory.consolidation import InvalidReview, ReviewConflict
 from personal_agent_memory.services.memory.diary_preparation import DiarySourceConflict
@@ -33,6 +34,14 @@ async def health(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok"})
 
 
+def summary_rate_limit_response(exc: SummaryRateLimited) -> JSONResponse:
+    return JSONResponse(
+        {"error": "summary_rate_limited"},
+        status_code=429,
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
+
+
 async def create_daily_diary(request: Request) -> JSONResponse:
     try:
         payload = await request.json()
@@ -53,6 +62,8 @@ async def create_daily_diary(request: Request) -> JSONResponse:
         result = await get_memory_service().create_daily_diary(diary_input)
     except DiarySourceConflict:
         return JSONResponse({"error": "diary_conflict", "retryable": True}, status_code=409)
+    except SummaryRateLimited as exc:
+        return summary_rate_limit_response(exc)
     except AuthenticationError as exc:
         return JSONResponse({"error": str(exc)}, status_code=401)
     return JSONResponse(result)
@@ -91,6 +102,8 @@ async def review_candidates(request: Request) -> JSONResponse:
         return JSONResponse({"error": "review_conflict", "retryable": True}, status_code=409)
     except InvalidReview as exc:
         return JSONResponse({"error": "invalid_review", "message": str(exc)}, status_code=422)
+    except SummaryRateLimited as exc:
+        return summary_rate_limit_response(exc)
     except (RuntimeError, TimeoutError):
         return JSONResponse({"error": "review_provider_failed"}, status_code=502)
     return JSONResponse(result)

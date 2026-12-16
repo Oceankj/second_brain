@@ -144,6 +144,32 @@ def test_timeout_does_not_retry_uncertain_write(monkeypatch, tmp_path):
     assert "completion is unknown" in (tmp_path / "summary.md").read_text()
 
 
+@pytest.mark.parametrize("delay", [45, 3600])
+def test_summary_rate_limit_waits_or_leaves_batch_pending(monkeypatch, tmp_path, delay):
+    error = urllib.error.HTTPError(
+        "https://memory.example/maintenance/review-candidates",
+        429,
+        "",
+        {"Retry-After": str(delay)},
+        io.BytesIO(b'{"error":"summary_rate_limited"}'),
+    )
+    run, requests, _ = run_workflow(
+        monkeypatch, tmp_path, [error, result("accepted")], max_batches="1"
+    )
+    sleeps = []
+    monkeypatch.setattr("time.sleep", sleeps.append)
+    if delay > 1800:
+        with pytest.raises(SystemExit, match="batch 1 remains pending"):
+            run()
+        assert len(requests) == 1
+        assert not sleeps
+    else:
+        run()
+        assert sleeps == [delay]
+        assert len(requests) == 2 and requests[0] == requests[1]
+        assert "| 1 | accepted |" in (tmp_path / "summary.md").read_text()
+
+
 def test_save_rejects_preview_response(monkeypatch, tmp_path):
     run, _, _ = run_workflow(monkeypatch, tmp_path, [result("preview")])
     with pytest.raises(SystemExit, match="unexpected status"):

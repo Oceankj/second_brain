@@ -19,7 +19,7 @@ from test_daily_diary_service import (
 from test_daily_diary_workflow import run_workflow
 
 from personal_agent_memory.contracts.memory import ReviewCandidatesInput
-from personal_agent_memory.providers.summaries import GroqSummaryProvider
+from personal_agent_memory.providers.summaries import GroqSummaryProvider, SummaryRateLimited
 from personal_agent_memory.providers.usage import usage_run
 from personal_agent_memory.repository.consolidation import ConsolidationRepository
 from personal_agent_memory.services.memory.consolidation import (
@@ -181,10 +181,40 @@ async def test_summary_failure_promotes_originals_with_auditable_fallback(error)
 
 
 @pytest.mark.anyio
+async def test_rate_limited_diary_leaves_candidate_pending(monkeypatch):
+    item = source("a", "2026-08-29")
+    service, repo, _, _ = setup_review([item])
+    provider = GroqSummaryProvider(
+        api_key="test-key", model="test", timeout_seconds=1, max_tokens=500
+    )
+    service.diary.summary_provider_factory = lambda: provider
+    plan = {"notes": [{"title": "Reviewed", "body": item["body"], "source_ids": ["a"]}]}
+    attempts = []
+
+    def rate_limit_classification(request, *, timeout):
+        attempts.append(request)
+        if len(attempts) == 1:
+            body = {
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(plan)}}]
+            }
+            return io.BytesIO(json.dumps(body).encode())
+        raise urllib.error.HTTPError(
+            request.full_url, 429, "", {"retry-after": "3600"}, io.BytesIO(b"{}")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", rate_limit_classification)
+    with pytest.raises(SummaryRateLimited):
+        await service.review(ReviewCandidatesInput(token="t"), user_id="user-local")
+    assert len(attempts) == 2
+    assert repo.memory_items.created == []
+    assert repo.memory_items.archived == []
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("transport_error", "kind", "workflow_reason"),
     [
-        ("http", "http_error", "HTTP 429 Too Many Requests (rate_limit_exceeded)"),
+        ("http", "http_error", "HTTP 503 Service Unavailable (capacity_exceeded)"),
         ("wrapped_timeout", "timeout", "timed out"),
         ("read_timeout", "timeout", "timed out"),
     ],
@@ -211,12 +241,12 @@ async def test_groq_failure_reaches_render_and_workflow_without_content(
             "error": {
                 "message": "private-upstream-message private-diary-content",
                 "failed_generation": "private-generated-body",
-                "code": "rate_limit_exceeded",
+                "code": "capacity_exceeded",
             }
         }
         raise urllib.error.HTTPError(
             request.full_url,
-            429,
+            503,
             "private-upstream-message",
             {"x-request-id": "req_01abcdefghijklmn"},
             io.BytesIO(json.dumps(error).encode()),
@@ -237,8 +267,8 @@ async def test_groq_failure_reaches_render_and_workflow_without_content(
     assert diagnostic["stage"] == "diary_classification"
     assert diagnostic["kind"] == kind
     if kind == "http_error":
-        assert diagnostic["http_status"] == 429
-        assert diagnostic["provider_code"] == "rate_limit_exceeded"
+        assert diagnostic["http_status"] == 503
+        assert diagnostic["provider_code"] == "capacity_exceeded"
         assert diagnostic["provider_request_id"] == "req_01abcdefghijklmn"
     else:
         assert "http_status" not in diagnostic

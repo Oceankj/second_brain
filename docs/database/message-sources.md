@@ -139,8 +139,10 @@ Classification status `structure_valid` means only schema and ID coverage passed
 not written back to source notes or user profiles. No classification restricts roles.
 
 Invalid model output, provider failures, or a source exceeding the per-call character
-budget retain the complete original section with a specific fallback status. No
-truncation or automatic retry is performed. If all sources are bookkeeping, standalone
+budget retain the complete original section with a specific fallback status. Groq HTTP
+429 pauses summary requests and retries after the cooldown. If the provider still
+requires a wait, the maintenance endpoint returns 429 with `Retry-After` before saving
+the batch. If all sources are bookkeeping, standalone
 diary creation returns skipped/no_substantive_content; review creates no empty diary.
 
 Created diary event metadata stores the preparation version and evidence mapping

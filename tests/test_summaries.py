@@ -3,12 +3,14 @@ import io
 import json
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
 
 import pytest
 
 from personal_agent_memory.config.loader import load_summary_settings
 from personal_agent_memory.config.models import Settings
-from personal_agent_memory.providers.summaries import CloudflareSummaryProvider
+from personal_agent_memory.providers import summaries
+from personal_agent_memory.providers.summaries import CloudflareSummaryProvider, SummaryRateLimited
 from personal_agent_memory.providers.usage import ledger
 from personal_agent_memory.server.application import build_summary_provider
 
@@ -133,7 +135,8 @@ def test_groq_summary_provider_uses_config_and_records_usage(monkeypatch):
 def test_groq_http_errors_only_expose_status(monkeypatch, status_code):
     def fake_urlopen(request, *, timeout):
         raise urllib.error.HTTPError(
-            request.full_url, status_code, "private detail", {}, io.BytesIO(b"private payload")
+            request.full_url, status_code, "private detail", {"retry-after": "3600"},
+            io.BytesIO(b"private payload")
         )
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
@@ -144,3 +147,70 @@ def test_groq_http_errors_only_expose_status(monkeypatch, status_code):
     error_message = f"^Groq summary request failed with HTTP {status_code}$"
     with pytest.raises(RuntimeError, match=error_message):
         asyncio.run(provider.summarize(system_prompt="Return JSON.", user_prompt="A private note."))
+
+
+@pytest.mark.parametrize(("retry_after", "expected_delay"), [("17", 17), ("invalid", 10)])
+def test_groq_waits_and_retries_same_request(monkeypatch, retry_after, expected_delay):
+    now = 100
+    requests = []
+    response = {"choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]}
+
+    async def sleep(delay):
+        nonlocal now
+        assert delay == expected_delay
+        now += delay
+
+    def fake_urlopen(request, *, timeout):
+        requests.append((now, request.data))
+        if len(requests) == 1:
+            raise urllib.error.HTTPError(
+                request.full_url, 429, "", {"retry-after": retry_after}, io.BytesIO(b"{}")
+            )
+        return io.BytesIO(json.dumps(response).encode())
+
+    monkeypatch.setattr(summaries, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    provider = summaries.GroqSummaryProvider(
+        api_key="test-key", model="test-model", timeout_seconds=4, max_tokens=100
+    )
+    result = asyncio.run(provider.summarize(system_prompt="Return JSON.", user_prompt="Summarize."))
+    assert result == "{}"
+    assert requests == [(100, requests[0][1]), (100 + expected_delay, requests[0][1])]
+    with ledger() as conn:
+        assert conn.execute("select status from model_calls order by started_at").fetchall() == [
+            ("failed",), ("succeeded",)
+        ]
+
+
+def test_groq_long_cooldown_blocks_other_requests_until_reset(monkeypatch):
+    now = 100
+    attempts = []
+
+    def fake_urlopen(request, *, timeout):
+        attempts.append(now)
+        if len(attempts) == 1:
+            raise urllib.error.HTTPError(
+                request.full_url, 429, "", {"retry-after": "600"}, io.BytesIO(b"{}")
+            )
+        return io.BytesIO(b'{"choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}')
+
+    monkeypatch.setattr(summaries, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    provider = summaries.GroqSummaryProvider(
+        api_key="test-key", model="test-model", timeout_seconds=4, max_tokens=100
+    )
+
+    async def exercise():
+        nonlocal now
+        for timestamp, remaining in [(100, 600), (200, 500)]:
+            now = timestamp
+            with pytest.raises(SummaryRateLimited) as error:
+                await provider.summarize(system_prompt="Return JSON.", user_prompt="Summarize.")
+            assert error.value.retry_after_seconds == remaining
+        now = 700
+        result = await provider.summarize(system_prompt="Return JSON.", user_prompt="Summarize.")
+        assert result == "{}"
+
+    asyncio.run(exercise())
+    assert attempts == [100, 700]
