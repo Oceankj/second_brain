@@ -47,6 +47,7 @@ jobs:
           python3 - <<'PY'
           import json
           from datetime import date
+          from http import HTTPStatus
           import os
           import time
           import uuid
@@ -77,6 +78,65 @@ jobs:
               if summary_path:
                   with open(summary_path, 'a', encoding='utf-8') as output:
                       output.write(text + '\n')
+          def report_summary_failures(result, batch, run_id):
+              # Only render enumerated fields, never raw response/exception strings.
+              reasons = {
+                  'http_error': 'HTTP error',
+                  'timeout': 'timed out',
+                  'connection_error': 'connection failed',
+                  'invalid_response': 'invalid response',
+                  'incomplete_response': 'incomplete response',
+                  'provider_error': 'provider error',
+              }
+              reported = set()
+              for field, stages in (
+                  ('candidate_summary_failures', ('candidate_plan',)),
+                  ('diary_provider_failures',
+                   ('diary_classification', 'diary_work_summary', 'diary_work_review')),
+              ):
+                  failures = result.get(field)
+                  if not isinstance(failures, list):
+                      continue
+                  for failure in failures:
+                      if not isinstance(failure, dict) or failure.get('stage') not in stages:
+                          continue
+                      stage = failure['stage']
+                      subject = 'Candidate review'
+                      if field == 'diary_provider_failures':
+                          try:
+                              subject = 'Diary ' + date.fromisoformat(failure['date']).isoformat()
+                          except (KeyError, TypeError, ValueError):
+                              continue
+                      kind = failure.get('kind')
+                      if not isinstance(kind, str) or kind not in reasons:
+                          continue
+                      reason = reasons[kind]
+                      status_code = failure.get('http_status')
+                      if kind == 'http_error' and type(status_code) is int and 300 <= status_code <= 599:
+                          reason = f'HTTP {status_code}'
+                          try:
+                              reason += ' ' + HTTPStatus(status_code).phrase
+                          except ValueError:
+                              pass
+                      code = failure.get('provider_code')
+                      if code in (
+                          'capacity_exceeded', 'context_length_exceeded', 'invalid_api_key',
+                          'json_validate_failed', 'model_decommissioned', 'model_not_found',
+                          'rate_limit_exceeded',
+                      ):
+                          reason += f' ({code})'
+                      finish_reason = failure.get('finish_reason')
+                      if kind == 'incomplete_response' and finish_reason in (
+                          'length', 'content_filter', 'tool_calls',
+                      ):
+                          reason += f' ({finish_reason})'
+                      provider = 'Groq ' if failure.get('provider') == 'groq' else ''
+                      message = f'{subject}, {stage}: {provider}{reason}.'
+                      if message not in reported:
+                          reported.add(message)
+                          line = f'Batch {batch} · {message} Usage run `{run_id}`.'
+                          summary('\n' + line)
+                          print(line)
           summary('## Candidate review and diary generation')
           summary('Mode: ' + ('dry run (no memory writes)' if payload['dry_run'] else 'save'))
           summary('\n| Batch | Status | Notes | Diaries | Remaining | Usage run |')
@@ -141,6 +201,7 @@ jobs:
                   run_id = 'unavailable'
               summary(f'| {batch + 1} | {status} | {len(notes)} | {len(diaries)} | '
                       f'{remaining} | {run_id} |')
+              report_summary_failures(result, batch + 1, run_id)
               if status == 'accepted' and diaries:
                   try:
                       dates = result['diary_provider_failure_dates']

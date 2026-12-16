@@ -100,6 +100,7 @@ class DailyDiaryService:
             summary_factory=self.summary_provider_factory,
             source_max_chars=self.source_max_chars,
             reply_context=reply_context,
+            day=payload.date.isoformat(),
         )
         body = prepared["body"]
         if not body:

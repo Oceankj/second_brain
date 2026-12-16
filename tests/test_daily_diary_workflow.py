@@ -101,6 +101,32 @@ def test_provider_outage_reports_saved_dates_after_draining(monkeypatch, tmp_pat
     assert "private" not in log + (tmp_path / "summary.md").read_text()
 
 
+def test_partial_summary_failure_is_visible_without_notification(monkeypatch, tmp_path, capsys):
+    response = {
+        **result("accepted"),
+        "diary_provider_failures": [
+            {
+                "date": "2026-11-18",
+                "stage": "diary_work_review",
+                "provider": "groq",
+                "kind": "http_error",
+                "http_status": 400,
+                "provider_code": "private-code",
+                "model": "private-model",
+                "provider_request_id": "private-request-id",
+                "message": "private-diary",
+            },
+            {"date": "2026-11-18", "stage": "private-stage", "kind": "timeout"},
+        ],
+    }
+    run, _, _ = run_workflow(monkeypatch, tmp_path, [response])
+    run()
+    for log in (capsys.readouterr().out, (tmp_path / "summary.md").read_text()):
+        assert "Diary 2026-11-18, diary_work_review: Groq HTTP 400 Bad Request" in log
+        assert "::error" not in log
+        assert "private-" not in log
+
+
 def test_batch_limit_stops_without_extra_post(monkeypatch, tmp_path):
     run, requests, _ = run_workflow(
         monkeypatch, tmp_path, [result("accepted", True)], max_batches="1"

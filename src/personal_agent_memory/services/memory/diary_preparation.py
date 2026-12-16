@@ -11,8 +11,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
-from personal_agent_memory.providers.summaries import SummaryProvider
-from personal_agent_memory.providers.usage import usage_stage
+from personal_agent_memory.providers.summaries import SummaryProvider, summary_stage
 
 CLASSIFY_PROMPT = """Choose the presentation of this diary source, then classify its blocks.
 Use presentation="work_report" for operational work: requests to fix a tool, implementation
@@ -122,12 +121,14 @@ async def prepare_diary(
     summary_factory: Callable[[], SummaryProvider],
     source_max_chars: int,
     reply_context: list[dict] | None = None,
+    day: str | None = None,
 ) -> dict:
     """Prepare excerpts and scoped work summaries; model review is not semantic proof."""
     result = {
         "version": "selective-summary-v2",
         "mode": "selective_summary",
         "sources": [],
+        "provider_failures": [],
         "excluded": [],
         "body": "",
         "semantic_validation": "not_performed",
@@ -163,7 +164,9 @@ async def prepare_diary(
                 status = "fallback_source_budget"
             else:
                 try:
-                    with usage_stage("diary_classification"):
+                    with summary_stage(
+                        "diary_classification", result["provider_failures"], day=day
+                    ):
                         raw = await summary_factory().summarize(
                             system_prompt=CLASSIFY_PROMPT,
                             user_prompt=prompt,
@@ -216,6 +219,8 @@ async def prepare_diary(
                 ancestors=ancestors,
                 summary_factory=summary_factory,
                 source_max_chars=source_max_chars,
+                failures=result["provider_failures"],
+                day=day,
             )
             if compression["status"] == "model_reviewed":
                 source_rendered = [compression["summary"]]
@@ -293,7 +298,7 @@ class WorkReview(BaseModel):
     preserves_scope: StrictBool
 
 
-async def summarize_work(blocks, *, ancestors, summary_factory, source_max_chars):
+async def summarize_work(blocks, *, ancestors, summary_factory, source_max_chars, failures, day):
     scope = preserved_work_scope(blocks)
     evidence = {
         "blocks": [{"id": b.id, "role": b.role, "text": b.text} for b in blocks],
@@ -312,7 +317,7 @@ async def summarize_work(blocks, *, ancestors, summary_factory, source_max_chars
     if not blocks or len(prompt) > source_max_chars:
         return {"status": "fallback_source_budget"}
     try:
-        with usage_stage("diary_work_summary"):
+        with summary_stage("diary_work_summary", failures, day=day):
             raw = await summary_factory().summarize(
                 system_prompt=WORK_SUMMARY_PROMPT,
                 user_prompt=prompt,
@@ -321,7 +326,7 @@ async def summarize_work(blocks, *, ancestors, summary_factory, source_max_chars
             candidate = WorkSummary.model_validate_json(raw)
         except ValidationError:
             # One bounded repair for malformed/overlong output, not open-ended prompt tuning.
-            with usage_stage("diary_work_summary"):
+            with summary_stage("diary_work_summary", failures, day=day):
                 raw = await summary_factory().summarize(
                     system_prompt=WORK_SUMMARY_PROMPT
                     + "\nPrevious output was invalid or too long. "
@@ -348,7 +353,7 @@ async def summarize_work(blocks, *, ancestors, summary_factory, source_max_chars
         review_prompt = json.dumps({**evidence, "summary": text}, ensure_ascii=False)
         if len(review_prompt) > source_max_chars:
             return {"status": "fallback_source_budget"}
-        with usage_stage("diary_work_review"):
+        with summary_stage("diary_work_review", failures, day=day):
             raw = await summary_factory().summarize(
                 system_prompt=WORK_REVIEW_PROMPT,
                 user_prompt=review_prompt,

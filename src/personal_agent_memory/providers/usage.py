@@ -92,6 +92,11 @@ def usage_stage(operation: str):
         _STAGE.reset(token)
 
 
+def current_usage_run_id() -> str | None:
+    run = _RUN.get()
+    return run["run_id"] if run else None
+
+
 def _count(mapping: dict, *names: str) -> int | None:
     for name in names:
         value = mapping.get(name)

@@ -1,13 +1,81 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
+import logging
 import math
+import re
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from typing import Protocol
 
-from personal_agent_memory.providers.usage import observe_usage, track_usage
+from personal_agent_memory.providers.usage import (
+    current_usage_run_id,
+    observe_usage,
+    track_usage,
+    usage_stage,
+)
+
+_LOGGER = logging.getLogger(__name__)
+_GROQ_ERROR_CODES = {
+    "capacity_exceeded",
+    "context_length_exceeded",
+    "invalid_api_key",
+    "json_validate_failed",
+    "model_decommissioned",
+    "model_not_found",
+    "rate_limit_exceeded",
+}
+
+
+class SummaryProviderError(RuntimeError):
+    def __init__(self, message: str, *, provider: str, model: str, kind: str, **details):
+        super().__init__(message)
+        self.diagnostic = {"provider": provider, "model": model, "kind": kind, **details}
+
+
+@contextmanager
+def summary_stage(stage: str, failures: list[dict], *, day: str | None = None):
+    """Record only diagnostic fields, even when the provider echoes the prompt in an error."""
+    with usage_stage(stage):
+        try:
+            yield
+        except (RuntimeError, OSError) as exc:
+            if isinstance(exc, SummaryProviderError):
+                diagnostic = exc.diagnostic
+            else:
+                diagnostic = {
+                    "kind": "timeout" if isinstance(exc, TimeoutError) else "provider_error"
+                }
+            failure = {"stage": stage, **diagnostic}
+            if day is not None:
+                failure["date"] = day
+            failures.append(failure)
+            _LOGGER.warning(
+                "Summary provider failure %s",
+                json.dumps({"usage_run_id": current_usage_run_id(), **failure}, sort_keys=True),
+            )
+            raise
+
+
+def _groq_http_error_details(exc: urllib.error.HTTPError) -> dict:
+    details = {"http_status": exc.code}
+    request_id = exc.headers.get("x-request-id") if exc.headers else None
+    if request_id and re.fullmatch(r"req_[A-Za-z0-9]{10,64}", request_id):
+        details["provider_request_id"] = request_id
+    try:
+        with exc:
+            body = json.loads(exc.read(8192))
+        error = body.get("error") if isinstance(body, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        if isinstance(code, str) and code in _GROQ_ERROR_CODES:
+            details["provider_code"] = code
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
+        # Unreadable error bodies must not hide the HTTP status we already received.
+        pass
+    return details
 
 
 class SummaryProvider(Protocol):
@@ -130,6 +198,11 @@ class GroqSummaryProvider:
             self._summarize_sync, system_prompt=system_prompt, user_prompt=user_prompt
         )
 
+    def _error(self, kind: str, message: str, **details) -> SummaryProviderError:
+        return SummaryProviderError(
+            message, provider="groq", model=self.model, kind=kind, **details
+        )
+
     @track_usage(provider="groq", operation="summary")
     def _summarize_sync(self, *, system_prompt: str, user_prompt: str) -> str:
         payload = {
@@ -155,18 +228,41 @@ class GroqSummaryProvider:
             with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
                 body = json.load(response)
         except urllib.error.HTTPError as exc:
-            exc.close()
-            raise RuntimeError(f"Groq summary request failed with HTTP {exc.code}") from None
-        except (OSError, ValueError):
-            raise RuntimeError("Groq summary request failed or returned invalid JSON") from None
+            raise self._error(
+                "http_error",
+                f"Groq summary request failed with HTTP {exc.code}",
+                **_groq_http_error_details(exc),
+            ) from None
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise self._error("timeout", "Groq summary request timed out") from None
+            raise self._error("connection_error", "Groq summary connection failed") from None
+        except TimeoutError:
+            raise self._error("timeout", "Groq summary request timed out") from None
+        except (OSError, http.client.HTTPException):
+            raise self._error("connection_error", "Groq summary connection failed") from None
+        except (ValueError, RecursionError):
+            raise self._error("invalid_response", "Groq summary returned invalid JSON") from None
         observe_usage(body)
         try:
             choice = body["choices"][0]
-            if choice["finish_reason"] != "stop":
-                raise RuntimeError("Groq summary did not finish normally")
+            finish_reason = choice["finish_reason"]
+            if finish_reason != "stop":
+                details = (
+                    {"finish_reason": finish_reason}
+                    if finish_reason in ("length", "content_filter", "tool_calls")
+                    else {}
+                )
+                raise self._error(
+                    "incomplete_response", "Groq summary did not finish normally", **details
+                )
             content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError):
-            raise RuntimeError("Groq summary response did not contain text") from None
+            raise self._error(
+                "invalid_response", "Groq summary response did not contain text"
+            ) from None
         if not isinstance(content, str) or not content.strip():
-            raise RuntimeError("Groq summary response contained empty or invalid text")
+            raise self._error(
+                "invalid_response", "Groq summary response contained empty or invalid text"
+            )
         return content.strip()

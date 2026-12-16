@@ -8,7 +8,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from personal_agent_memory.contracts.memory import ReviewCandidatesInput
-from personal_agent_memory.providers.usage import usage_stage
+from personal_agent_memory.providers.summaries import summary_stage
 from personal_agent_memory.services.memory.chunking import chunk_text
 from personal_agent_memory.services.memory.daily_diary import (
     DailyDiaryService,
@@ -360,6 +360,7 @@ class CandidateReviewService:
             await self._related(selected, user_id=user_id) if split_plan is None else []
         )
         dropped_reply_context: list[dict] = []
+        candidate_summary_failures = []
         if split_plan is not None:
             plan = split_plan
             plan_mode = "verbatim_fallback"
@@ -431,7 +432,7 @@ class CandidateReviewService:
                 fallback_reason = "source_budget_exceeded"
             else:
                 try:
-                    with usage_stage("candidate_plan"):
+                    with summary_stage("candidate_plan", candidate_summary_failures):
                         raw = await self.diary.summary_provider_factory().summarize(
                             system_prompt=REVIEW_PROMPT,
                             user_prompt=prompt,
@@ -466,6 +467,7 @@ class CandidateReviewService:
         selected_ids = [item["id"] for item in selected]
         diaries = []
         provider_failure_dates = []
+        diary_provider_failures = []
         for day in days:
             sources = await repo.consolidation.diary_sources(
                 user_id=user_id,
@@ -481,7 +483,9 @@ class CandidateReviewService:
                 summary_factory=self.diary.summary_provider_factory,
                 source_max_chars=self.diary.source_max_chars,
                 reply_context=day_context,
+                day=day.isoformat(),
             )
+            diary_provider_failures.extend(prepared["provider_failures"])
             body = prepared["body"]
             if not body:
                 continue
@@ -516,6 +520,8 @@ class CandidateReviewService:
             "has_more": len(candidates) > len(selected),
             "notes": [note.model_dump() for note in plan.notes],
             "diary_provider_failure_dates": provider_failure_dates,
+            "diary_provider_failures": diary_provider_failures,
+            "candidate_summary_failures": candidate_summary_failures,
             "diaries": [
                 {
                     "date": d["date"].isoformat(),

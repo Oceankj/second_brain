@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import io
 import json
+import urllib.error
+import urllib.request
 from copy import deepcopy
 from datetime import date
 from types import SimpleNamespace
@@ -13,8 +16,11 @@ from test_daily_diary_service import (
     make_service,
     make_source_item,
 )
+from test_daily_diary_workflow import run_workflow
 
 from personal_agent_memory.contracts.memory import ReviewCandidatesInput
+from personal_agent_memory.providers.summaries import GroqSummaryProvider
+from personal_agent_memory.providers.usage import usage_run
 from personal_agent_memory.repository.consolidation import ConsolidationRepository
 from personal_agent_memory.services.memory.consolidation import (
     REVIEW_PROMPT,
@@ -175,6 +181,89 @@ async def test_summary_failure_promotes_originals_with_auditable_fallback(error)
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("transport_error", "kind", "workflow_reason"),
+    [
+        ("http", "http_error", "HTTP 429 Too Many Requests (rate_limit_exceeded)"),
+        ("wrapped_timeout", "timeout", "timed out"),
+        ("read_timeout", "timeout", "timed out"),
+    ],
+)
+async def test_groq_failure_reaches_render_and_workflow_without_content(
+    monkeypatch, tmp_path, caplog, capsys, transport_error, kind, workflow_reason
+):
+    item = source("a", "2026-08-29")
+    item["body"] = "private-diary-content"
+    service, repo, _, _ = setup_review([item])
+    provider = GroqSummaryProvider(
+        api_key="private-groq-token", model="openai/gpt-oss-120b", timeout_seconds=1, max_tokens=500
+    )
+    service.diary.summary_provider_factory = lambda: provider
+    monkeypatch.setenv("MEMORY_USAGE_LOG_PATH", str(tmp_path / "usage.sqlite3"))
+
+    def fail_summary(request, *, timeout):
+        assert item["body"] in request.data.decode()
+        if transport_error == "wrapped_timeout":
+            raise urllib.error.URLError(TimeoutError("private-timeout-message"))
+        if transport_error == "read_timeout":
+            raise TimeoutError("private-timeout-message")
+        error = {
+            "error": {
+                "message": "private-upstream-message private-diary-content",
+                "failed_generation": "private-generated-body",
+                "code": "rate_limit_exceeded",
+            }
+        }
+        raise urllib.error.HTTPError(
+            request.full_url,
+            429,
+            "private-upstream-message",
+            {"x-request-id": "req_01abcdefghijklmn"},
+            io.BytesIO(json.dumps(error).encode()),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail_summary)
+    with usage_run("candidate_review", dry_run=False) as run_id:
+        result = await service.review(ReviewCandidatesInput(token="t"), user_id="user-local")
+    result["usage_run_id"] = run_id
+
+    assert result["status"] == "accepted"
+    assert item["body"] in result["diaries"][0]["body"]
+    assert item["body"] == result["notes"][0]["body"]
+    assert repo.memory_items.archived == ["a"]
+    assert result["diary_provider_failure_dates"] == ["2026-08-29"]
+    (diagnostic,) = result["diary_provider_failures"]
+    assert diagnostic["date"] == "2026-08-29"
+    assert diagnostic["stage"] == "diary_classification"
+    assert diagnostic["kind"] == kind
+    if kind == "http_error":
+        assert diagnostic["http_status"] == 429
+        assert diagnostic["provider_code"] == "rate_limit_exceeded"
+        assert diagnostic["provider_request_id"] == "req_01abcdefghijklmn"
+    else:
+        assert "http_status" not in diagnostic
+    records = [
+        json.loads(record.getMessage().removeprefix("Summary provider failure "))
+        for record in caplog.records
+        if record.name.endswith(".providers.summaries")
+    ]
+    assert {"usage_run_id": run_id, **diagnostic} in records
+    assert any(record["stage"] == "candidate_plan" for record in records)
+
+    run, _, _ = run_workflow(monkeypatch, tmp_path, [result])
+    with pytest.raises(SystemExit, match="Diary summaries unavailable"):
+        run()
+    output = capsys.readouterr().out
+    report = (tmp_path / "summary.md").read_text()
+    for log in (output, report):
+        assert f"Diary 2026-08-29, diary_classification: Groq {workflow_reason}" in log
+        assert f"Candidate review, candidate_plan: Groq {workflow_reason}" in log
+        assert run_id in log
+        assert "saved verbatim" in log
+    assert "private-" not in caplog.text + json.dumps(records) + output + report
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("second_presentation", ["verbatim", "work_report"])
 async def test_diary_outage_requires_provider_errors_for_every_source(second_presentation):
     service, _, summary, _ = setup_review([source("a", "2026-11-18"), source("b", "2026-11-18")])
@@ -190,6 +279,10 @@ async def test_diary_outage_requires_provider_errors_for_every_source(second_pre
     result = await service.review(ReviewCandidatesInput(token="t"), user_id="user-local")
     expected = ["2026-11-18"] if second_presentation == "work_report" else []
     assert result["diary_provider_failure_dates"] == expected
+    stages = ["diary_classification"]
+    if second_presentation == "work_report":
+        stages.append("diary_work_summary")
+    assert [failure["stage"] for failure in result["diary_provider_failures"]] == stages
 
 
 @pytest.mark.anyio
